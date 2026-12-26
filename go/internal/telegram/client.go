@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 const apiRoot = "https://api.telegram.org"
@@ -85,6 +87,34 @@ func (c *Client) fileURL(filePath string) string {
 	return fmt.Sprintf("%s/file/bot%s/%s", apiRoot, c.Token, filePath)
 }
 
+// redact strips the bot token from a transport error. net/http reports
+// failures as a *url.Error carrying the full request URL, and Bot API URLs
+// embed the token, so an unredacted error would put the secret in the logs.
+// The error chain is preserved, so errors.Is / errors.As keep working.
+func (c *Client) redact(err error) error {
+	if err == nil || c.Token == "" {
+		return err
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		ue.URL = strings.ReplaceAll(ue.URL, c.Token, "<redacted>")
+	}
+	if strings.Contains(err.Error(), c.Token) {
+		// Not a *url.Error (or the token is somewhere else in the text):
+		// fall back to a scrubbed message that still unwraps to the cause.
+		return &redactedError{msg: strings.ReplaceAll(err.Error(), c.Token, "<redacted>"), cause: err}
+	}
+	return err
+}
+
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
 type apiResponse struct {
 	OK          bool            `json:"ok"`
 	Description string          `json:"description,omitempty"`
@@ -132,7 +162,7 @@ func (c *Client) doMultipart(ctx context.Context, method string, fields map[stri
 func (c *Client) do(req *http.Request) (json.RawMessage, error) {
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.redact(err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
@@ -165,7 +195,7 @@ func (c *Client) Download(ctx context.Context, filePath string) ([]byte, error) 
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, c.redact(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
