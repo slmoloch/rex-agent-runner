@@ -37,6 +37,10 @@ type Daemon struct {
 	voice     *voice.Client // nil when not configured
 	allowed   map[int64]struct{}
 
+	// turns runs Telegram-triggered work off the poll loop, one conversation
+	// (session target) at a time.
+	turns serialQueues
+
 	systemPrompt string
 	jobPort      int
 }
@@ -185,4 +189,3 @@ func installDir() string {
 	}
 	return "."
 }
-

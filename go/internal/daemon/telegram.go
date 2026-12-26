@@ -106,20 +106,37 @@ func (d *Daemon) handleUpdate(ctx context.Context, u telegram.Update) {
 		slog.Info("forum topic event", "chat", m.Chat.ID, "topic", o.target, "name", m.TopicName())
 		return
 	}
+	// /start and /restart are answered straight from the poll loop so they
+	// work even while the conversation is in the middle of a long turn.
+	switch m.Command() {
+	case "start":
+		_ = o.tg.SendMessage(ctx, d.startMessage(o))
+		return
+	case "restart":
+		_ = o.tg.SendMessage(ctx, "Restarting…")
+		slog.Info("restart requested via telegram", "user", m.From.ID)
+		// Exit so the process manager (launchd / systemd) relaunches us.
+		go func() {
+			time.Sleep(time.Second)
+			os.Exit(0)
+		}()
+		return
+	}
+	// Everything that runs a turn is queued per conversation: messages in
+	// one topic are handled in order, but a long turn there no longer stops
+	// the poll loop from picking up messages for other topics.
+	d.turns.submit(o.target, func() { d.handleMessage(ctx, m, o) })
+}
+
+// handleMessage processes one authorized message. It runs on the
+// conversation's queue, so it may block for as long as the turn takes.
+func (d *Daemon) handleMessage(ctx context.Context, m *telegram.Message, o origin) {
+	if ctx.Err() != nil {
+		return // shutting down: don't start turns that would be killed at once
+	}
 	if cmd := m.Command(); cmd != "" {
-		switch cmd {
-		case "start":
-			_ = o.tg.SendMessage(ctx, d.startMessage(o))
-		case "new":
+		if cmd == "new" {
 			d.handleNewConversation(ctx, o)
-		case "restart":
-			_ = o.tg.SendMessage(ctx, "Restarting…")
-			slog.Info("restart requested via telegram", "user", m.From.ID)
-			// Exit so the process manager (launchd / systemd) relaunches us.
-			go func() {
-				time.Sleep(time.Second)
-				os.Exit(0)
-			}()
 		}
 		return
 	}
