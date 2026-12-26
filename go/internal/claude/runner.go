@@ -29,6 +29,10 @@ type Options struct {
 	IdleTimeout  time.Duration // 0 => DefaultIdleTimeout
 	MaxTimeout   time.Duration // 0 => unlimited
 
+	// Workdir overrides Runner.Workdir for this run when non-empty. A
+	// session must always be resumed from the directory it was started in.
+	Workdir string
+
 	// Env holds extra "KEY=value" entries appended to the subprocess
 	// environment. rex uses it to tell `rex user` / `rex dispatch` which
 	// Telegram chat and forum topic the turn belongs to.
@@ -110,6 +114,9 @@ func (r *Runner) Run(ctx context.Context, opts Options) (*Result, error) {
 
 	cmd := exec.CommandContext(runCtx, r.Bin, args...)
 	cmd.Dir = r.Workdir
+	if opts.Workdir != "" {
+		cmd.Dir = opts.Workdir
+	}
 	cmd.Env = os.Environ()
 	if opts.SessionID != "" {
 		cmd.Env = append(cmd.Env, "REX_SESSION_ID="+opts.SessionID)

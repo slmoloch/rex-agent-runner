@@ -55,10 +55,21 @@ func (d *Daemon) authorized(u telegram.Update) bool {
 	if u.Message == nil || u.Message.From == nil {
 		return false
 	}
-	_, ok := d.allowed[u.Message.From.ID]
-	if !ok {
-		slog.Warn("unauthorized update", "from", u.Message.From.ID)
+	from := u.Message.From.ID
+	if d.isOwner(from) {
+		return true
 	}
+	// Guests of a shared chat are authorized inside that chat only.
+	if sp := d.shared[u.Message.Chat.ID]; sp != nil && sp.allows(from) {
+		return true
+	}
+	slog.Warn("unauthorized update", "from", from, "chat", u.Message.Chat.ID)
+	return false
+}
+
+// isOwner reports whether a user is on the global allow-list.
+func (d *Daemon) isOwner(userID int64) bool {
+	_, ok := d.allowed[userID]
 	return ok
 }
 
@@ -79,7 +90,16 @@ type origin struct {
 // dispatches) can find their way back into the topic later.
 func (d *Daemon) originFor(m *telegram.Message) origin {
 	o := origin{chatID: m.Chat.ID, target: session.Main}
-	if threadID := m.ThreadID(); threadID != 0 {
+	if sp := d.shared[m.Chat.ID]; sp != nil {
+		// A shared chat never lands in the main session, forum or not.
+		o.threadID = m.ThreadID()
+		o.target = sp.target(o.threadID)
+		name := m.TopicName()
+		if name == "" && o.threadID == 0 {
+			name = sp.cfg.Name
+		}
+		d.sessions.TouchTopic(o.target, m.Chat.ID, o.threadID, name)
+	} else if threadID := m.ThreadID(); threadID != 0 {
 		o.threadID = threadID
 		o.target = session.TopicTarget(threadID)
 		d.sessions.TouchTopic(o.target, m.Chat.ID, threadID, m.TopicName())
@@ -113,6 +133,10 @@ func (d *Daemon) handleUpdate(ctx context.Context, u telegram.Update) {
 		_ = o.tg.SendMessage(ctx, d.startMessage(o))
 		return
 	case "restart":
+		if !d.isOwner(m.From.ID) {
+			_ = o.tg.SendMessage(ctx, "Only the owner can restart me.")
+			return
+		}
 		_ = o.tg.SendMessage(ctx, "Restarting…")
 		slog.Info("restart requested via telegram", "user", m.From.ID)
 		// Exit so the process manager (launchd / systemd) relaunches us.
@@ -251,12 +275,13 @@ func (d *Daemon) handleVoice(ctx context.Context, m *telegram.Message, o origin)
 			"I got your voice message, but voice support is off: the OpenAI API key is not configured.")
 		return
 	}
-	if err := os.MkdirAll(d.ws.Inbox, 0o755); err != nil {
+	_, inbox := d.filesFor(o)
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
 		slog.Error("inbox mkdir", "err", err)
 		return
 	}
 	ts := time.Now().Format("20060102-150405")
-	src := filepath.Join(d.ws.Inbox, fmt.Sprintf("%s-voice-%s.ogg", ts, m.Voice.FileUniqueID))
+	src := filepath.Join(inbox, fmt.Sprintf("%s-voice-%s.ogg", ts, m.Voice.FileUniqueID))
 
 	tgFile, err := o.tg.GetFile(ctx, m.Voice.FileID)
 	if err != nil {
@@ -309,7 +334,7 @@ func (d *Daemon) handleVoice(ctx context.Context, m *telegram.Message, o origin)
 		return
 	}
 
-	replyPath := filepath.Join(d.ws.Inbox, fmt.Sprintf("%s-reply-%s.ogg", ts, m.Voice.FileUniqueID))
+	replyPath := filepath.Join(inbox, fmt.Sprintf("%s-reply-%s.ogg", ts, m.Voice.FileUniqueID))
 	if err := d.voice.Synthesize(ctx, resp, replyPath); err != nil {
 		slog.Error("synth failed, falling back to text", "err", err)
 		_ = o.tg.SendMessageMarkdownChunks(ctx, resp)
@@ -355,7 +380,8 @@ func pickFile(m *telegram.Message) attachedFile {
 }
 
 func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attachedFile, o origin) {
-	if err := os.MkdirAll(d.ws.Inbox, 0o755); err != nil {
+	root, inbox := d.filesFor(o)
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
 		slog.Error("inbox mkdir", "err", err)
 		return
 	}
@@ -372,13 +398,13 @@ func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attached
 		return
 	}
 	ts := time.Now().Format("20060102-150405")
-	dest := filepath.Join(d.ws.Inbox, ts+"-"+filepath.Base(a.name))
+	dest := filepath.Join(inbox, ts+"-"+filepath.Base(a.name))
 	if err := os.WriteFile(dest, data, 0o644); err != nil {
 		slog.Error("save file", "err", err)
 		return
 	}
 
-	rel, err := filepath.Rel(d.ws.Root, dest)
+	rel, err := filepath.Rel(root, dest)
 	if err != nil {
 		rel = dest
 	}
