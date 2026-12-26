@@ -146,6 +146,11 @@ func (d *Daemon) handleUpdate(ctx context.Context, u telegram.Update) {
 		}()
 		return
 	}
+	if sp := d.shared[m.Chat.ID]; sp != nil && sp.cfg.OnlyWhenAddressed &&
+		m.Command() == "" && !sp.addressed(m, d.botUser(ctx)) {
+		d.overhear(ctx, sp, m, o)
+		return
+	}
 	// Everything that runs a turn is queued per conversation: messages in
 	// one topic are handled in order, but a long turn there no longer stops
 	// the poll loop from picking up messages for other topics.
@@ -247,7 +252,7 @@ func (d *Daemon) handleText(ctx context.Context, m *telegram.Message, o origin) 
 	done := d.keepTyping(ctx, o.tg)
 	defer done()
 
-	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(m.Text, o), o.target, "telegram", "", &o)
+	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(d.sharedContext(m, o)+m.Text, o), o.target, "telegram", "", &o)
 	if used {
 		return
 	}
@@ -324,7 +329,7 @@ func (d *Daemon) handleVoice(ctx context.Context, m *telegram.Message, o origin)
 		prompt += "\nCaption: " + caption
 	}
 
-	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(prompt, o), o.target, "telegram-voice", "", &o)
+	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(d.sharedContext(m, o)+prompt, o), o.target, "telegram-voice", "", &o)
 	if used {
 		return
 	}
@@ -379,40 +384,45 @@ func pickFile(m *telegram.Message) attachedFile {
 	return attachedFile{}
 }
 
-func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attachedFile, o origin) {
+// saveIncoming downloads an attached file into the conversation's inbox and
+// returns its path relative to the conversation's root, and its size.
+func (d *Daemon) saveIncoming(ctx context.Context, a attachedFile, o origin) (rel string, size int, err error) {
 	root, inbox := d.filesFor(o)
 	if err := os.MkdirAll(inbox, 0o755); err != nil {
-		slog.Error("inbox mkdir", "err", err)
-		return
+		return "", 0, fmt.Errorf("inbox mkdir: %w", err)
 	}
 	tgFile, err := o.tg.GetFile(ctx, a.fileID)
 	if err != nil {
-		slog.Error("getFile", "err", err)
-		_ = o.tg.SendMessage(ctx, "Sorry, I couldn't download that file.")
-		return
+		return "", 0, fmt.Errorf("getFile: %w", err)
 	}
 	data, err := o.tg.Download(ctx, tgFile.FilePath)
 	if err != nil {
-		slog.Error("download", "err", err)
-		_ = o.tg.SendMessage(ctx, "Sorry, I couldn't download that file.")
-		return
+		return "", 0, fmt.Errorf("download: %w", err)
 	}
 	ts := time.Now().Format("20060102-150405")
 	dest := filepath.Join(inbox, ts+"-"+filepath.Base(a.name))
 	if err := os.WriteFile(dest, data, 0o644); err != nil {
-		slog.Error("save file", "err", err)
-		return
+		return "", 0, fmt.Errorf("save file: %w", err)
 	}
-
-	rel, err := filepath.Rel(root, dest)
+	rel, err = filepath.Rel(root, dest)
 	if err != nil {
 		rel = dest
+	}
+	return rel, len(data), nil
+}
+
+func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attachedFile, o origin) {
+	rel, size, err := d.saveIncoming(ctx, a, o)
+	if err != nil {
+		slog.Error("incoming file", "err", err)
+		_ = o.tg.SendMessage(ctx, "Sorry, I couldn't download that file.")
+		return
 	}
 	caption := strings.TrimSpace(m.Caption)
 	lines := []string{
 		"The user sent a file via Telegram.",
 		"Path (relative to workspace): " + rel,
-		fmt.Sprintf("Size: %d bytes", len(data)),
+		fmt.Sprintf("Size: %d bytes", size),
 	}
 	if caption != "" {
 		lines = append(lines, "Caption: "+caption)
@@ -425,7 +435,7 @@ func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attached
 	done := d.keepTyping(ctx, o.tg)
 	defer done()
 
-	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(prompt, o), o.target, "telegram-file", "", &o)
+	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(d.sharedContext(m, o)+prompt, o), o.target, "telegram-file", "", &o)
 	if used {
 		return
 	}

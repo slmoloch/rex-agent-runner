@@ -45,6 +45,15 @@ type SharedChat struct {
 	ChatID         int64   `json:"chat_id"`
 	Workdir        string  `json:"workdir"`
 	AllowedUserIDs []int64 `json:"allowed_user_ids,omitempty"`
+
+	// OnlyWhenAddressed makes rex act only on messages meant for it: an
+	// @mention of the bot, a reply to one of its messages, a /command, or a
+	// message that starts with one of CallNames ("rex, render scene 3").
+	// Everything else is treated as people talking to each other: no turn is
+	// run, and the lines are handed to the agent as context the next time it
+	// is addressed.
+	OnlyWhenAddressed bool     `json:"only_when_addressed,omitempty"`
+	CallNames         []string `json:"call_names,omitempty"`
 }
 
 // Paths groups the resolved filesystem locations derived from a Config.

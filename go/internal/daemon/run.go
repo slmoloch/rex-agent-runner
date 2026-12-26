@@ -40,6 +40,12 @@ type Daemon struct {
 	// shared maps a Telegram chat id to the shared space serving it.
 	shared map[int64]*sharedSpace
 
+	// overheard holds, per session target, what people in an
+	// only-when-addressed chat said to each other since the bot last acted.
+	overheard chatter
+
+	me botIdentity
+
 	// turns runs Telegram-triggered work off the poll loop, one conversation
 	// (session target) at a time.
 	turns serialQueues
