@@ -17,7 +17,8 @@ func (d *Daemon) dailyResetLoop(ctx context.Context) {
 	slog.Info("daily reset scheduler started")
 	for {
 		now := time.Now()
-		tomorrow := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Add(24 * time.Hour)
+		// Calendar arithmetic, not +24h: DST days are 23 or 25 hours long.
+		tomorrow := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, now.Location())
 		wait := time.Until(tomorrow)
 		slog.Info("daily reset scheduled", "at", tomorrow, "in", wait)
 		select {

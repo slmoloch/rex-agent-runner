@@ -83,8 +83,38 @@ type Message struct {
 }
 
 type User struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username,omitempty"`
+	ID        int64  `json:"id"`
+	IsBot     bool   `json:"is_bot,omitempty"`
+	FirstName string `json:"first_name,omitempty"`
+	Username  string `json:"username,omitempty"`
+}
+
+// DisplayName is what to call a user in a prompt: first name, else
+// @username, else the numeric id.
+func (u *User) DisplayName() string {
+	switch {
+	case u == nil:
+		return "someone"
+	case u.FirstName != "":
+		return u.FirstName
+	case u.Username != "":
+		return "@" + u.Username
+	default:
+		return "user " + strconv.FormatInt(u.ID, 10)
+	}
+}
+
+// GetMe returns the bot's own account.
+func (c *Client) GetMe(ctx context.Context) (*User, error) {
+	raw, err := c.doJSON(ctx, "getMe", url.Values{})
+	if err != nil {
+		return nil, err
+	}
+	var u User
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return nil, fmt.Errorf("getMe decode: %w", err)
+	}
+	return &u, nil
 }
 
 type Chat struct {

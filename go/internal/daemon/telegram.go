@@ -55,10 +55,21 @@ func (d *Daemon) authorized(u telegram.Update) bool {
 	if u.Message == nil || u.Message.From == nil {
 		return false
 	}
-	_, ok := d.allowed[u.Message.From.ID]
-	if !ok {
-		slog.Warn("unauthorized update", "from", u.Message.From.ID)
+	from := u.Message.From.ID
+	if d.isOwner(from) {
+		return true
 	}
+	// Guests of a shared chat are authorized inside that chat only.
+	if sp := d.shared[u.Message.Chat.ID]; sp != nil && sp.allows(from) {
+		return true
+	}
+	slog.Warn("unauthorized update", "from", from, "chat", u.Message.Chat.ID)
+	return false
+}
+
+// isOwner reports whether a user is on the global allow-list.
+func (d *Daemon) isOwner(userID int64) bool {
+	_, ok := d.allowed[userID]
 	return ok
 }
 
@@ -79,7 +90,16 @@ type origin struct {
 // dispatches) can find their way back into the topic later.
 func (d *Daemon) originFor(m *telegram.Message) origin {
 	o := origin{chatID: m.Chat.ID, target: session.Main}
-	if threadID := m.ThreadID(); threadID != 0 {
+	if sp := d.shared[m.Chat.ID]; sp != nil {
+		// A shared chat never lands in the main session, forum or not.
+		o.threadID = m.ThreadID()
+		o.target = sp.target(o.threadID)
+		name := m.TopicName()
+		if name == "" && o.threadID == 0 {
+			name = sp.cfg.Name
+		}
+		d.sessions.TouchTopic(o.target, m.Chat.ID, o.threadID, name)
+	} else if threadID := m.ThreadID(); threadID != 0 {
 		o.threadID = threadID
 		o.target = session.TopicTarget(threadID)
 		d.sessions.TouchTopic(o.target, m.Chat.ID, threadID, m.TopicName())
@@ -106,20 +126,46 @@ func (d *Daemon) handleUpdate(ctx context.Context, u telegram.Update) {
 		slog.Info("forum topic event", "chat", m.Chat.ID, "topic", o.target, "name", m.TopicName())
 		return
 	}
+	// /start and /restart are answered straight from the poll loop so they
+	// work even while the conversation is in the middle of a long turn.
+	switch m.Command() {
+	case "start":
+		_ = o.tg.SendMessage(ctx, d.startMessage(o))
+		return
+	case "restart":
+		if !d.isOwner(m.From.ID) {
+			_ = o.tg.SendMessage(ctx, "Only the owner can restart me.")
+			return
+		}
+		_ = o.tg.SendMessage(ctx, "Restarting…")
+		slog.Info("restart requested via telegram", "user", m.From.ID)
+		// Exit so the process manager (launchd / systemd) relaunches us.
+		go func() {
+			time.Sleep(time.Second)
+			os.Exit(0)
+		}()
+		return
+	}
+	if sp := d.shared[m.Chat.ID]; sp != nil && sp.cfg.OnlyWhenAddressed &&
+		m.Command() == "" && !sp.addressed(m, d.botUser(ctx)) {
+		d.overhear(ctx, sp, m, o)
+		return
+	}
+	// Everything that runs a turn is queued per conversation: messages in
+	// one topic are handled in order, but a long turn there no longer stops
+	// the poll loop from picking up messages for other topics.
+	d.turns.submit(o.target, func() { d.handleMessage(ctx, m, o) })
+}
+
+// handleMessage processes one authorized message. It runs on the
+// conversation's queue, so it may block for as long as the turn takes.
+func (d *Daemon) handleMessage(ctx context.Context, m *telegram.Message, o origin) {
+	if ctx.Err() != nil {
+		return // shutting down: don't start turns that would be killed at once
+	}
 	if cmd := m.Command(); cmd != "" {
-		switch cmd {
-		case "start":
-			_ = o.tg.SendMessage(ctx, d.startMessage(o))
-		case "new":
+		if cmd == "new" {
 			d.handleNewConversation(ctx, o)
-		case "restart":
-			_ = o.tg.SendMessage(ctx, "Restarting…")
-			slog.Info("restart requested via telegram", "user", m.From.ID)
-			// Exit so the process manager (launchd / systemd) relaunches us.
-			go func() {
-				time.Sleep(time.Second)
-				os.Exit(0)
-			}()
 		}
 		return
 	}
@@ -206,7 +252,7 @@ func (d *Daemon) handleText(ctx context.Context, m *telegram.Message, o origin) 
 	done := d.keepTyping(ctx, o.tg)
 	defer done()
 
-	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(m.Text, o), o.target, "telegram", "", &o)
+	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(d.sharedContext(m, o)+m.Text, o), o.target, "telegram", "", &o)
 	if used {
 		return
 	}
@@ -234,12 +280,13 @@ func (d *Daemon) handleVoice(ctx context.Context, m *telegram.Message, o origin)
 			"I got your voice message, but voice support is off: the OpenAI API key is not configured.")
 		return
 	}
-	if err := os.MkdirAll(d.ws.Inbox, 0o755); err != nil {
+	_, inbox := d.filesFor(o)
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
 		slog.Error("inbox mkdir", "err", err)
 		return
 	}
 	ts := time.Now().Format("20060102-150405")
-	src := filepath.Join(d.ws.Inbox, fmt.Sprintf("%s-voice-%s.ogg", ts, m.Voice.FileUniqueID))
+	src := filepath.Join(inbox, fmt.Sprintf("%s-voice-%s.ogg", ts, m.Voice.FileUniqueID))
 
 	tgFile, err := o.tg.GetFile(ctx, m.Voice.FileID)
 	if err != nil {
@@ -282,7 +329,7 @@ func (d *Daemon) handleVoice(ctx context.Context, m *telegram.Message, o origin)
 		prompt += "\nCaption: " + caption
 	}
 
-	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(prompt, o), o.target, "telegram-voice", "", &o)
+	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(d.sharedContext(m, o)+prompt, o), o.target, "telegram-voice", "", &o)
 	if used {
 		return
 	}
@@ -292,7 +339,7 @@ func (d *Daemon) handleVoice(ctx context.Context, m *telegram.Message, o origin)
 		return
 	}
 
-	replyPath := filepath.Join(d.ws.Inbox, fmt.Sprintf("%s-reply-%s.ogg", ts, m.Voice.FileUniqueID))
+	replyPath := filepath.Join(inbox, fmt.Sprintf("%s-reply-%s.ogg", ts, m.Voice.FileUniqueID))
 	if err := d.voice.Synthesize(ctx, resp, replyPath); err != nil {
 		slog.Error("synth failed, falling back to text", "err", err)
 		_ = o.tg.SendMessageMarkdownChunks(ctx, resp)
@@ -337,39 +384,45 @@ func pickFile(m *telegram.Message) attachedFile {
 	return attachedFile{}
 }
 
-func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attachedFile, o origin) {
-	if err := os.MkdirAll(d.ws.Inbox, 0o755); err != nil {
-		slog.Error("inbox mkdir", "err", err)
-		return
+// saveIncoming downloads an attached file into the conversation's inbox and
+// returns its path relative to the conversation's root, and its size.
+func (d *Daemon) saveIncoming(ctx context.Context, a attachedFile, o origin) (rel string, size int, err error) {
+	root, inbox := d.filesFor(o)
+	if err := os.MkdirAll(inbox, 0o755); err != nil {
+		return "", 0, fmt.Errorf("inbox mkdir: %w", err)
 	}
 	tgFile, err := o.tg.GetFile(ctx, a.fileID)
 	if err != nil {
-		slog.Error("getFile", "err", err)
-		_ = o.tg.SendMessage(ctx, "Sorry, I couldn't download that file.")
-		return
+		return "", 0, fmt.Errorf("getFile: %w", err)
 	}
 	data, err := o.tg.Download(ctx, tgFile.FilePath)
 	if err != nil {
-		slog.Error("download", "err", err)
-		_ = o.tg.SendMessage(ctx, "Sorry, I couldn't download that file.")
-		return
+		return "", 0, fmt.Errorf("download: %w", err)
 	}
 	ts := time.Now().Format("20060102-150405")
-	dest := filepath.Join(d.ws.Inbox, ts+"-"+filepath.Base(a.name))
+	dest := filepath.Join(inbox, ts+"-"+filepath.Base(a.name))
 	if err := os.WriteFile(dest, data, 0o644); err != nil {
-		slog.Error("save file", "err", err)
-		return
+		return "", 0, fmt.Errorf("save file: %w", err)
 	}
-
-	rel, err := filepath.Rel(d.ws.Root, dest)
+	rel, err = filepath.Rel(root, dest)
 	if err != nil {
 		rel = dest
+	}
+	return rel, len(data), nil
+}
+
+func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attachedFile, o origin) {
+	rel, size, err := d.saveIncoming(ctx, a, o)
+	if err != nil {
+		slog.Error("incoming file", "err", err)
+		_ = o.tg.SendMessage(ctx, "Sorry, I couldn't download that file.")
+		return
 	}
 	caption := strings.TrimSpace(m.Caption)
 	lines := []string{
 		"The user sent a file via Telegram.",
 		"Path (relative to workspace): " + rel,
-		fmt.Sprintf("Size: %d bytes", len(data)),
+		fmt.Sprintf("Size: %d bytes", size),
 	}
 	if caption != "" {
 		lines = append(lines, "Caption: "+caption)
@@ -382,7 +435,7 @@ func (d *Daemon) handleFile(ctx context.Context, m *telegram.Message, a attached
 	done := d.keepTyping(ctx, o.tg)
 	defer done()
 
-	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(prompt, o), o.target, "telegram-file", "", &o)
+	resp, used := d.runInSessionFrom(ctx, d.withTopicContext(d.sharedContext(m, o)+prompt, o), o.target, "telegram-file", "", &o)
 	if used {
 		return
 	}

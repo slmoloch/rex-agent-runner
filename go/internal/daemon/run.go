@@ -37,6 +37,19 @@ type Daemon struct {
 	voice     *voice.Client // nil when not configured
 	allowed   map[int64]struct{}
 
+	// shared maps a Telegram chat id to the shared space serving it.
+	shared map[int64]*sharedSpace
+
+	// overheard holds, per session target, what people in an
+	// only-when-addressed chat said to each other since the bot last acted.
+	overheard chatter
+
+	me botIdentity
+
+	// turns runs Telegram-triggered work off the poll loop, one conversation
+	// (session target) at a time.
+	turns serialQueues
+
 	systemPrompt string
 	jobPort      int
 }
@@ -105,6 +118,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		allowed:      allowed,
 		systemPrompt: systemPrompt,
 		jobPort:      port,
+		shared:       loadSharedSpaces(cfg),
 	}
 
 	srv, err := server.Listen(port, server.New(tlStore, seStore, cbStore, d.RunJob).Routes())
@@ -185,4 +199,3 @@ func installDir() string {
 	}
 	return "."
 }
-

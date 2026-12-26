@@ -56,12 +56,17 @@ func (d *Daemon) runInSessionFrom(ctx context.Context, prompt, sessionTarget, tr
 	if sessionID != "" {
 		d.sessions.MarkRunning(sessionID)
 	}
-	result, err := d.runner.Run(ctx, claude.Options{
+	opts := claude.Options{
 		Prompt:       prompt,
 		SessionID:    sessionID,
 		SystemPrompt: d.systemPrompt,
 		Env:          d.replyEnv(sessionTarget, sessionID, callerSession, o),
-	})
+	}
+	if sp := d.spaceFor(sessionTarget, sessionID, callerSession, o); sp != nil {
+		opts.Workdir = sp.workdir
+		opts.SystemPrompt = sp.systemPrompt()
+	}
+	result, err := d.runner.Run(ctx, opts)
 	if sessionID != "" {
 		d.sessions.MarkStopped(sessionID)
 	}
